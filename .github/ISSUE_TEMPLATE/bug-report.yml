@@ -1,0 +1,28 @@
+name: Report a problem
+description: A reproducible problem with capturing, finding or opening an image on Windows.
+title: "Bug: "
+body:
+  - type: markdown
+    attributes:
+      value: Please use a synthetic test image. Do not post private screenshots, window titles, clipboard contents, local usernames or complete paths.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Give the Nexus version or commit, Windows version, and installer, portable or source build. For layout issues include display scale.
+      placeholder: Nexus 1.0.0, Windows 11 x64, MSI, 150% scale
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can someone reproduce it?
+      description: Start from a fresh launch. Say whether monitoring was on and how the test image reached the clipboard.
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true

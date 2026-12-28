@@ -1,0 +1,25 @@
+# Product binaries and local tool caches. Distribute builds as release assets.
+/target/
+/dist/
+/.build/
+*.pdb
+*.wixpdb
+*.wixobj
+
+# Local editors, virtual environments and private machine settings.
+.vs/
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.local
+Thumbs.db
+.DS_Store
+
+# Developer captures and manual QA output must not enter the source tree.
+# Public documentation images under docs/ are deliberately NOT ignored.
+/captures/
+/screenshots/
+/local-captures/
+/qa-output/
