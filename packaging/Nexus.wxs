@@ -17,6 +17,23 @@
     <Property Id="APPLICATIONPROGRAMSFOLDER" Secure="yes">
       <RegistrySearch Id="FindNexusMenuDir" Root="HKCU" Key="Software\Crin\Nexus\Installer" Name="MenuDir" Type="raw" Win64="yes" />
     </Property>
+    <!-- Startup is a per-user convenience. A prior, managed explicit opt-out
+         is preserved across later major upgrades; repair never rewrites it. -->
+    <Property Id="NEXUSSTARTUPMANAGED" Secure="yes">
+      <RegistrySearch Id="FindStartupManagement" Root="HKCU" Key="Software\Crin\Nexus\Installer" Name="StartupManaged" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="NEXUSSTARTUPCOMMAND" Secure="yes">
+      <RegistrySearch Id="FindStartupCommand" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Crin.Nexus" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="NEXUSOLDCAPTURE" Secure="yes">
+      <RegistrySearch Id="FindCaptureAtSignIn" Root="HKCU" Key="Software\Crin\Nexus" Name="CaptureAtSignIn" Type="raw" Win64="yes" />
+    </Property>
+    <!-- Explicit app opt-in can survive a real upgrade. Install never grants capture consent. -->
+    <Property Id="NEXUSCAPTUREVALUE" Value="0" />
+    <SetProperty Id="NEXUSCAPTUREVALUE" Action="SetCaptureDefault" Value="0" After="AppSearch">1</SetProperty>
+    <SetProperty Id="NEXUSCAPTUREVALUE" Action="RestoreClipboardConsent" Value="1" After="SetCaptureDefault">WIX_UPGRADE_DETECTED AND NEXUSSTARTUPMANAGED AND NEXUSSTARTUPCOMMAND AND NEXUSOLDCAPTURE = "#1"</SetProperty>
+    <SetProperty Id="NEXUSCAPTUREVALUE" Action="RestoreFolderConsent" Value="3" After="RestoreClipboardConsent">WIX_UPGRADE_DETECTED AND NEXUSSTARTUPMANAGED AND NEXUSSTARTUPCOMMAND AND NEXUSOLDCAPTURE = "#3"</SetProperty>
+    <SetProperty Id="NEXUSSTARTUPVALUE" Value="&quot;[INSTALLFOLDER]Nexus.exe&quot; --background" After="CostFinalize">NOT NEXUSSTARTUPMANAGED OR NEXUSSTARTUPCOMMAND</SetProperty>
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
@@ -26,7 +43,13 @@
               <Component Id="Executable" Guid="2CCAB0FD-64EB-4F3C-B665-BF1BA77DD3EE" Win64="yes">
                 <File Id="NexusExe" Source="$(var.ExeFile)" Name="Nexus.exe" />
                 <RegistryValue Root="HKCU" Key="Software\Crin\Nexus\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+                <RegistryValue Root="HKCU" Key="Software\Crin\Nexus\Installer" Name="StartupManaged" Type="integer" Value="1" />
                 <RegistryValue Root="HKCU" Key="Software\Crin\Nexus\Installer" Name="ExeComponent" Type="integer" Value="1" KeyPath="yes" />
+              </Component>
+              <Component Id="StartWithWindows" Guid="0828FFFB-EFAD-4CA9-80A7-0857A997555D" Win64="yes" NeverOverwrite="yes">
+                <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Crin.Nexus" Type="string" Value="[NEXUSSTARTUPVALUE]" />
+                <RegistryValue Root="HKCU" Key="Software\Crin\Nexus" Name="CaptureAtSignIn" Type="integer" Value="[NEXUSCAPTUREVALUE]" />
+                <RegistryValue Root="HKCU" Key="Software\Crin\Nexus\Installer" Name="StartupComponent" Type="integer" Value="1" KeyPath="yes" />
               </Component>
               <Component Id="Notices" Guid="BC845256-7DFA-43A4-A3B2-34518F906F86" Win64="yes">
                 <File Id="LicenseFile" Name="LICENSE.txt" Source="$(var.LicenseFile)" />
@@ -52,7 +75,7 @@
       </Directory>
     </Directory>
     <Feature Id="Complete" Title="Nexus" Level="1">
-      <ComponentRef Id="Executable" /><ComponentRef Id="Notices" /><ComponentRef Id="StartMenuItem" />
+      <ComponentRef Id="Executable" /><ComponentRef Id="StartWithWindows" /><ComponentRef Id="Notices" /><ComponentRef Id="StartMenuItem" />
     </Feature>
     <UIRef Id="WixUI_Minimal" />
     <WixVariable Id="WixUIDialogBmp" Value="$(var.ArtworkDir)\wizard-dialog.bmp" />

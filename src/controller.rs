@@ -1,9 +1,12 @@
 //! Coordinates the UI, capture worker and the local-only library.
 use crate::core::{Capture, CaptureMonitor, Vault};
 use crate::native::NativeSource;
+use crate::shell::open_local;
+use crate::tray::{Tray, TrayAction};
 use std::io;
 use std::path::Path;
 use std::sync::{
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
     Arc, Mutex,
 };
@@ -19,81 +22,48 @@ struct Worker {
     tx: Sender<Command>,
     join: Option<JoinHandle<()>>,
 }
-pub struct Controller {
-    watch_folder: bool,
-    vault: Vault,
-    worker: Option<Worker>,
-    updates: Receiver<String>,
+struct Control {
+    tx: Sender<Command>,
     generation: Arc<Mutex<u64>>,
+    active: Arc<AtomicBool>,
+    watch_folder: AtomicBool,
+    consented: AtomicBool,
+    op: Mutex<()>,
 }
 fn unavailable() -> io::Error {
     io::Error::other("The capture worker is unavailable. Restart Nexus to try again.")
 }
-impl Controller {
-    pub fn new(vault: Vault, live: bool) -> io::Result<Self> {
-        let (post, updates) = mpsc::channel();
-        let generation = Arc::new(Mutex::new(0u64));
-        let worker = if live {
-            let (tx, commands) = mpsc::channel();
-            let v = vault.clone();
-            let g = generation.clone();
-            let join = thread::Builder::new()
-                .name("nexus-capture".into())
-                .spawn(move || capture_loop(commands, post, g, v))?;
-            Some(Worker {
-                tx,
-                join: Some(join),
-            })
-        } else {
-            None
-        };
-        Ok(Self {
-            watch_folder: false,
-            vault,
-            updates,
-            generation,
-            worker,
-        })
-    }
-    pub fn root_dir(&self) -> &Path {
-        self.vault.root_dir()
-    }
-    pub fn records(&self) -> io::Result<Vec<Capture>> {
-        self.vault.records()
-    }
-    pub fn active(&self) -> bool {
-        self.generation.lock().map(|v| *v % 2 != 0).unwrap_or(false)
-    }
-    pub fn watch_folder(&self) -> bool {
-        self.watch_folder
-    }
-    pub fn set_watch_folder(&mut self, enabled: bool) -> io::Result<()> {
-        if self.active() {
-            return Err(io::Error::other(
-                "Pause monitoring before changing sources.",
+impl Control {
+    fn change(&self, requested: Option<bool>, visible_consent: bool) -> io::Result<bool> {
+        let _guard = self.op.lock().map_err(|_| unavailable())?;
+        let on = requested.unwrap_or(!self.active.load(Ordering::Acquire));
+        if on == self.active.load(Ordering::Acquire) {
+            return Ok(on);
+        }
+        if on && !visible_consent && !self.consented.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Open Nexus to allow screenshot monitoring first.",
             ));
         }
-        self.watch_folder = enabled;
-        Ok(())
-    }
-    pub fn toggle(&mut self) -> io::Result<bool> {
-        let worker = self
-            .worker
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Monitoring is disabled in preview mode."))?;
         let epoch = {
             let mut n = self.generation.lock().map_err(|_| unavailable())?;
             *n = n.wrapping_add(1);
             *n
         };
-        if epoch % 2 == 0 {
-            worker.tx.send(Command::Disarm).map_err(|_| unavailable())?;
+        if !on {
+            self.active.store(false, Ordering::Release);
+            self.tx.send(Command::Disarm).map_err(|_| unavailable())?;
             return Ok(false);
         }
         let (tx, rx) = mpsc::channel();
-        let arm = worker
+        let arm = self
             .tx
-            .send(Command::Arm(epoch, self.watch_folder, tx))
+            .send(Command::Arm(
+                epoch,
+                self.watch_folder.load(Ordering::Acquire),
+                tx,
+            ))
             .map_err(|_| unavailable())
             .and_then(|_| {
                 rx.recv_timeout(Duration::from_secs(5))
@@ -103,10 +73,276 @@ impl Controller {
             if let Ok(mut x) = self.generation.lock() {
                 *x = epoch.wrapping_add(1);
             }
-            let _ = worker.tx.send(Command::Disarm);
+            let _ = self.tx.send(Command::Disarm);
+            self.active.store(false, Ordering::Release);
             return Err(e);
         }
+        self.consented.store(true, Ordering::Release);
+        self.active.store(true, Ordering::Release);
         Ok(true)
+    }
+}
+pub struct Controller {
+    vault: Vault,
+    worker: Option<Worker>,
+    updates: Receiver<String>,
+    posts: Sender<String>,
+    control: Option<Arc<Control>>,
+    generation: Arc<Mutex<u64>>,
+    tray: Option<Tray>,
+    tray_actions: Receiver<TrayAction>,
+    tray_posts: Sender<TrayAction>,
+    background: bool,
+    local_folder_choice: bool,
+}
+impl Controller {
+    pub fn new(vault: Vault, live: bool) -> io::Result<Self> {
+        let (post, updates) = mpsc::channel();
+        let (tray_posts, tray_actions) = mpsc::channel();
+        let generation = Arc::new(Mutex::new(0u64));
+        let (worker, control) = if live {
+            let (tx, commands) = mpsc::channel();
+            let v = vault.clone();
+            let g = generation.clone();
+            let worker_post = post.clone();
+            let join = thread::Builder::new()
+                .name("nexus-capture".into())
+                .spawn(move || capture_loop(commands, worker_post, g, v))?;
+            let control = Arc::new(Control {
+                tx: tx.clone(),
+                generation: generation.clone(),
+                active: Arc::new(AtomicBool::new(false)),
+                watch_folder: AtomicBool::new(false),
+                consented: AtomicBool::new(false),
+                op: Mutex::new(()),
+            });
+            (
+                Some(Worker {
+                    tx,
+                    join: Some(join),
+                }),
+                Some(control),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            vault,
+            updates,
+            posts: post,
+            generation,
+            worker,
+            control,
+            tray: None,
+            tray_actions,
+            tray_posts,
+            background: live && std::env::args_os().any(|a| a == "--background"),
+            local_folder_choice: false,
+        })
+    }
+    pub fn root_dir(&self) -> &Path {
+        self.vault.root_dir()
+    }
+    pub fn records(&self) -> io::Result<Vec<Capture>> {
+        self.vault.records()
+    }
+    pub fn active(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|c| c.active.load(Ordering::Acquire))
+    }
+    pub fn watch_folder(&self) -> bool {
+        self.control
+            .as_ref()
+            .map(|c| c.watch_folder.load(Ordering::Acquire))
+            .unwrap_or(self.local_folder_choice)
+    }
+    pub fn set_watch_folder(&mut self, enabled: bool) -> io::Result<()> {
+        if let Some(c) = self.control.as_ref() {
+            let _guard = c.op.lock().map_err(|_| unavailable())?;
+            if c.active.load(Ordering::Acquire) {
+                return Err(io::Error::other(
+                    "Pause monitoring before changing sources.",
+                ));
+            }
+            if let Ok(flags) = crate::startup::monitor_flags() {
+                let (auto, folder) = crate::startup::parse_monitor_flags(flags);
+                if auto && folder != enabled {
+                    crate::startup::set_monitor_flags(0)?;
+                }
+            }
+            c.watch_folder.store(enabled, Ordering::Release);
+            // A newly chosen source needs fresh consent, even within this run.
+            c.consented.store(false, Ordering::Release);
+        }
+        self.local_folder_choice = enabled;
+        Ok(())
+    }
+    pub fn toggle(&mut self) -> io::Result<bool> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Monitoring is disabled in preview mode."))?
+            .change(None, true)
+    }
+    pub fn startup_enabled(&self) -> io::Result<bool> {
+        if self.control.is_none() {
+            return Ok(false);
+        }
+        crate::startup::enabled()
+    }
+    pub fn set_startup_enabled(&self, enabled: bool) -> io::Result<()> {
+        if self.control.is_none() {
+            return Err(io::Error::other(
+                "Startup settings are unavailable in preview mode.",
+            ));
+        }
+        if !enabled {
+            crate::startup::set_monitor_flags(0)?;
+        }
+        crate::startup::set_enabled(enabled, &std::env::current_exe()?)
+    }
+    pub fn monitor_at_startup(&self) -> bool {
+        self.control.is_some()
+            && crate::startup::monitor_flags()
+                .map(crate::startup::parse_monitor_flags)
+                .is_ok_and(|x| x.0)
+    }
+    pub fn set_monitor_at_startup(&self, enabled: bool) -> io::Result<()> {
+        let c = self
+            .control
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Startup settings are unavailable in preview mode."))?;
+        let _guard = c.op.lock().map_err(|_| unavailable())?;
+        if enabled && !c.consented.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Start monitoring and approve the capture sources first.",
+            ));
+        }
+        let flags = if enabled {
+            1 | if c.watch_folder.load(Ordering::Acquire) {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        crate::startup::set_monitor_flags(flags)
+    }
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+    pub fn launch_in_background(&self) -> bool {
+        self.background && self.has_tray()
+    }
+    pub fn tray_action(&self) -> Option<TrayAction> {
+        self.tray_actions.try_recv().ok()
+    }
+    pub fn tray(&mut self, cc: &eframe::CreationContext<'_>) -> io::Result<()> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let control_live = self.control.clone();
+        let fixture = control_live.is_none() && std::env::args_os().any(|a| a == "--tray-demo");
+        if control_live.is_none() && !fixture {
+            return Ok(());
+        }
+        if self.tray.is_some() {
+            return Ok(());
+        }
+        let hwnd = match cc.window_handle().map_err(io::Error::other)?.as_raw() {
+            RawWindowHandle::Win32(w) => w.hwnd.get(),
+            _ => return Err(io::Error::other("Nexus could not access the Windows tray.")),
+        };
+        let sender = self.tray_posts.clone();
+        if fixture {
+            let posts = self.posts.clone();
+            self.tray = Some(Tray::new(
+                hwnd,
+                cc.egui_ctx.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move |action| {
+                    let visible_action = if matches!(action, TrayAction::Toggle) {
+                        let _ =
+                            posts.send("Monitoring is disabled in synthetic tray preview.".into());
+                        TrayAction::Show
+                    } else {
+                        action
+                    };
+                    let _ = sender.send(visible_action);
+                    true
+                }),
+            )?);
+            return Ok(());
+        }
+        let c = control_live.expect("live controller");
+        let posts = self.posts.clone();
+        let control = c.clone();
+        self.tray = Some(Tray::new(
+            hwnd,
+            cc.egui_ctx.clone(),
+            c.active.clone(),
+            Box::new(move |action| match action {
+                TrayAction::Show => {
+                    let _ = sender.send(TrayAction::Show);
+                    true
+                }
+                TrayAction::Quit => {
+                    let _ = control.change(Some(false), false);
+                    let _ = sender.send(TrayAction::Quit);
+                    true
+                }
+                TrayAction::Toggle => {
+                    if !control.active.load(Ordering::Acquire)
+                        && !control.consented.load(Ordering::Acquire)
+                    {
+                        let _ = sender.send(TrayAction::Toggle);
+                        return true;
+                    }
+                    match control.change(None, false) {
+                        Ok(on) => {
+                            let _ = posts.send(
+                                if on {
+                                    "Monitoring resumed."
+                                } else {
+                                    "Monitoring paused."
+                                }
+                                .into(),
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            let _ = posts.send(format!("Could not change monitoring: {e}"));
+                            let _ = sender.send(TrayAction::Show);
+                            true
+                        }
+                    }
+                }
+            }),
+        )?);
+        // A normal launch always begins paused. Sign-in can restore only a
+        // separate, explicitly consented source preference.
+        if self.background {
+            if let Ok(flags) = crate::startup::monitor_flags() {
+                let (enabled, folder) = crate::startup::parse_monitor_flags(flags);
+                if enabled {
+                    c.watch_folder.store(folder, Ordering::Release);
+                    c.consented.store(true, Ordering::Release);
+                    match c.change(Some(true), false) {
+                        Ok(_) => {
+                            let _ = self
+                                .posts
+                                .send("Monitoring started at sign-in, as requested.".into());
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .posts
+                                .send(format!("Startup monitoring could not start: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     pub fn rename(&self, c: &Capture, name: &str) -> io::Result<Capture> {
         self.vault.rename(c, name)
@@ -134,8 +370,10 @@ impl Controller {
         self.updates.try_iter().collect()
     }
 }
+
 impl Drop for Controller {
     fn drop(&mut self) {
+        self.tray.take();
         if let Ok(mut x) = self.generation.lock() {
             *x = 0;
         }
@@ -401,40 +639,109 @@ pub fn open_licenses() -> io::Result<()> {
     drop(f);
     open_local(&path)
 }
-#[cfg(windows)]
-fn open_local(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: isize,
-            verb: *const u16,
-            file: *const u16,
-            params: *const u16,
-            dir: *const u16,
-            show: i32,
-        ) -> isize;
-    }
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
-    let rc = unsafe {
-        ShellExecuteW(
-            0,
-            verb.as_ptr(),
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
+
+#[cfg(test)]
+mod consent_lifecycle_qa {
+    //! These tests use a fake command receiver, never NativeSource or the registry.
+    use super::*;
+
+    fn control() -> (Control, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Control {
+                tx,
+                generation: Arc::new(Mutex::new(0)),
+                active: Arc::new(AtomicBool::new(false)),
+                watch_folder: AtomicBool::new(false),
+                consented: AtomicBool::new(false),
+                op: Mutex::new(()),
+            },
+            rx,
         )
-    };
-    if rc <= 32 {
-        return Err(io::Error::other(
-            "Windows could not open the file or folder.",
-        ));
     }
-    Ok(())
-}
-#[cfg(not(windows))]
-fn open_local(_: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only."))
+
+    #[test]
+    fn unconsented_tray_request_never_arms_a_capture_worker() {
+        let (c, rx) = control();
+        let err = c.change(Some(true), false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!c.active.load(Ordering::Acquire));
+        assert!(!c.consented.load(Ordering::Acquire));
+        assert_eq!(*c.generation.lock().unwrap(), 0);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn consented_arm_pause_resume_and_quit_have_distinct_worker_epochs() {
+        let (c, rx) = control();
+        let mock = thread::spawn(move || {
+            for expected_epoch in [1, 3] {
+                match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    Command::Arm(epoch, folder, reply) => {
+                        assert_eq!(epoch, expected_epoch);
+                        assert!(!folder);
+                        reply.send(Ok(())).unwrap();
+                    }
+                    _ => panic!("expected one new monitoring epoch"),
+                }
+                assert!(matches!(
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    Command::Disarm
+                ));
+            }
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Err(RecvTimeoutError::Disconnected)
+            ));
+        });
+
+        assert!(c.change(None, true).unwrap());
+        assert!(c.active.load(Ordering::Acquire));
+        assert!(c.consented.load(Ordering::Acquire));
+        assert_eq!(*c.generation.lock().unwrap(), 1);
+        assert!(!c.change(Some(false), false).unwrap());
+        assert!(!c.active.load(Ordering::Acquire));
+        assert_eq!(*c.generation.lock().unwrap(), 2);
+        assert!(c.change(None, false).unwrap());
+        assert_eq!(*c.generation.lock().unwrap(), 3);
+        assert!(!c.change(Some(false), false).unwrap());
+        assert!(!c.active.load(Ordering::Acquire));
+        assert_eq!(*c.generation.lock().unwrap(), 4);
+        assert!(!c.change(Some(false), false).unwrap()); // already paused: no duplicate command
+        drop(c);
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn failed_arm_never_grants_consent_or_leaves_active_state() {
+        let (c, rx) = control();
+        let mock = thread::spawn(move || {
+            match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Command::Arm(1, false, reply) => {
+                    reply
+                        .send(Err(io::Error::other("synthetic arm failed")))
+                        .unwrap();
+                }
+                _ => panic!("expected attempted monitoring"),
+            }
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Command::Disarm
+            ));
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Err(RecvTimeoutError::Disconnected)
+            ));
+        });
+        assert!(c.change(None, true).is_err());
+        assert!(!c.active.load(Ordering::Acquire));
+        assert!(!c.consented.load(Ordering::Acquire));
+        assert_eq!(*c.generation.lock().unwrap(), 2);
+        assert_eq!(
+            c.change(None, false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(c);
+        mock.join().unwrap();
+    }
 }

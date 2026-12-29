@@ -236,3 +236,72 @@ fn record_from_another_vault_cannot_be_renamed_from_here() {
     assert!(tmp1.vault().rename(&foreign, "Unrelated").is_err());
     assert_eq!(fs::read(&foreign.path).unwrap(), before);
 }
+
+#[test]
+fn shell_actions_reject_stale_and_foreign_records_before_dispatch() {
+    use snapvault_core::controller::Controller;
+    let tmp = Scratch::new();
+    let other = Scratch::new();
+    let vault = tmp.vault();
+    let original = vault.save_png(&png(87), "Editor").unwrap();
+    let foreign = other.vault().save_png(&png(91), "Editor").unwrap();
+    let mut tampered = original.clone();
+    tampered.path = foreign.path.clone();
+    let controller = Controller::new(vault.clone(), false).unwrap();
+    for record in [&foreign, &tampered] {
+        assert!(controller.open_file(record).is_err());
+        assert!(controller.open_folder(Some(record)).is_err());
+    }
+    let renamed = vault.rename(&original, "Updated capture").unwrap();
+    assert!(controller.open_file(&original).is_err());
+    assert!(controller.open_folder(Some(&original)).is_err());
+    assert!(renamed.path.is_file());
+    assert_eq!(fs::read(&foreign.path).unwrap(), png(91));
+}
+
+#[test]
+fn isolated_preview_is_paused_and_cannot_turn_on_live_monitoring() {
+    use snapvault_core::controller::Controller;
+    let tmp = Scratch::new();
+    let vault = tmp.vault();
+    let mut controller = Controller::new(vault.clone(), false).unwrap();
+    assert!(!controller.active());
+    assert!(!controller.watch_folder());
+    assert!(controller.toggle().is_err());
+    assert!(!controller.active());
+    assert!(controller.records().unwrap().is_empty());
+}
+
+#[test]
+fn startup_capture_requires_a_valid_explicit_consent_flag() {
+    use snapvault_core::startup::parse_monitor_flags;
+    for flags in [0, 2, 4, 5, 6, 7, 0x8000_0001, u32::MAX] {
+        assert_eq!(
+            parse_monitor_flags(flags),
+            (false, false),
+            "unexpected monitoring consent for unknown or invalid flag {flags}"
+        );
+    }
+    assert_eq!(parse_monitor_flags(1), (true, false));
+    assert_eq!(parse_monitor_flags(3), (true, true));
+}
+
+#[test]
+fn fixture_cannot_enable_or_disable_real_startup_or_monitoring() {
+    use snapvault_core::controller::Controller;
+    let tmp = Scratch::new();
+    let mut c = Controller::new(tmp.vault(), false).unwrap();
+    assert!(!c.startup_enabled().unwrap());
+    assert!(!c.monitor_at_startup());
+    assert!(!c.has_tray());
+    assert!(!c.launch_in_background());
+    for on in [true, false] {
+        assert!(c.set_startup_enabled(on).is_err());
+        assert!(c.set_monitor_at_startup(on).is_err());
+    }
+    assert!(c.set_watch_folder(true).is_ok());
+    assert!(c.watch_folder());
+    assert!(c.toggle().is_err(), "fixture must not access live capture source");
+    assert!(!c.active());
+    assert!(!c.monitor_at_startup());
+}

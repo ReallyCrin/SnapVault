@@ -1,6 +1,6 @@
 [package]
 name = "snapvault-core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "A private, local-first Windows capture library."
 license = "MIT"
@@ -16,6 +16,7 @@ name = "Nexus"
 path = "src/main.rs"
 
 [dependencies]
+raw-window-handle = "0.6"
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "ico"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ExpectedVersion='1.0.1')
 $ErrorActionPreference='Stop'; Set-StrictMode -Version 2.0
 $f=[IO.File]::OpenRead((Resolve-Path -LiteralPath $Executable).Path)
 $r=[IO.BinaryReader]::new($f)
@@ -42,6 +42,6 @@ try {
     $unexpected=@($dlls | Where-Object {$_ -match '^(vcruntime|msvcp|concrt)\d+.*\.dll$'})
     if($unexpected.Count){throw ('This EXE requires an external Visual C++ runtime: '+($unexpected -join ', ')+'. Rebuild with the checked-in static CRT configuration.')}
     $version=([Diagnostics.FileVersionInfo]::GetVersionInfo($f.Name))
-    if($version.ProductName -cne 'Nexus' -or $version.FileVersion -ne '1.0.0'){throw 'Nexus icon/version resources are missing or stale.'}
+    if($version.ProductName -cne 'Nexus' -or $version.FileVersion -ne $ExpectedVersion){throw 'Nexus icon/version resources are missing or stale.'}
     Write-Host ('PE OK: x64 GUI app, Nexus '+$version.FileVersion+'; imports: '+(($dlls|Sort-Object -Unique) -join ', '))
 } finally {$r.Dispose()}

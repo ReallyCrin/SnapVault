@@ -18,9 +18,18 @@ impl Drop for Fixture {
 }
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args
-        .iter()
-        .any(|a| a == "--self-test" || a == "--ui-smoke" || a == "--demo")
+    if args.len() > 1 {
+        return Err("Specify at most one launch option.".into());
+    }
+    let mode = args.first().and_then(|a| a.to_str()).unwrap_or("");
+    if [
+        "--self-test",
+        "--ui-smoke",
+        "--demo",
+        "--tray-demo",
+        "--open-image-smoke",
+    ]
+    .contains(&mode)
     {
         let fixture = Fixture::new()?;
         let vault = Vault::new(fixture.0.join(APP_NAME))?;
@@ -36,7 +45,12 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("Synthetic save and reopen validation failed".into());
         }
-        if args.iter().any(|x| x == "--ui-smoke" || x == "--demo") {
+        if mode == "--open-image-smoke" {
+            Controller::new(vault, false)?.open_file(&renamed)?;
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            return Ok(());
+        }
+        if mode == "--ui-smoke" || mode == "--demo" || mode == "--tray-demo" {
             let _ = vault.rename(
                 &renamed,
                 first
@@ -45,24 +59,86 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|s| s.to_str())
                     .ok_or("Invalid synthetic filename")?,
             )?;
-            ui::run(
-                Controller::new(vault, false)?,
-                args.iter().any(|x| x == "--ui-smoke"),
-            )?;
+            ui::run(Controller::new(vault, false)?, mode == "--ui-smoke")?;
         }
         return Ok(());
     }
-    if args.len() == 1 && args[0] == "--licenses" {
+    if mode == "--licenses" {
         snapvault_core::controller::open_licenses()?;
         return Ok(());
     }
-    if !args.is_empty() {
+    if !args.is_empty() && mode != "--background" {
         return Err("Unrecognized launch option.".into());
     }
+    let Some(_lock) = InstanceLock::acquire()? else {
+        if mode != "--background" {
+            // A second shortcut launch reveals the running utility instead of
+            // adding another capture worker or competing startup/tray icon.
+            for attempt in 0..12 {
+                if snapvault_core::tray::show_existing() {
+                    break;
+                }
+                if attempt < 11 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+        return Ok(());
+    };
     let vault = Vault::new(pictures()?.join(APP_NAME))?;
     ui::run(Controller::new(vault, true)?, false)?;
     Ok(())
 }
+#[cfg(windows)]
+struct InstanceLock(isize);
+#[cfg(windows)]
+impl InstanceLock {
+    fn acquire() -> io::Result<Option<Self>> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(attrs: *mut std::ffi::c_void, owned: i32, name: *const u16) -> isize;
+            fn GetLastError() -> u32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let name: Vec<_> = "Local\\Crin.Nexus.UI.17AC42D0"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let (h, e) = unsafe {
+            let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            (h, GetLastError())
+        };
+        if h == 0 {
+            return Err(io::Error::from_raw_os_error(e as i32));
+        }
+        if e == 183 {
+            unsafe { CloseHandle(h) };
+            return Ok(None);
+        }
+        Ok(Some(Self(h)))
+    }
+}
+#[cfg(windows)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+#[cfg(not(windows))]
+struct InstanceLock;
+#[cfg(not(windows))]
+impl InstanceLock {
+    fn acquire() -> io::Result<Option<Self>> {
+        Ok(Some(Self))
+    }
+}
+
 #[cfg(windows)]
 fn pictures() -> io::Result<PathBuf> {
     use std::ffi::{c_void, OsString};
@@ -121,7 +197,9 @@ fn pictures() -> io::Result<PathBuf> {
 fn main() {
     if let Err(err) = launch() {
         eprintln!("Nexus: {err}");
-        if !std::env::args_os().any(|x| x == "--self-test" || x == "--ui-smoke") {
+        if !std::env::args_os()
+            .any(|x| x == "--self-test" || x == "--ui-smoke" || x == "--open-image-smoke")
+        {
             show_error(&err.to_string());
         }
         std::process::exit(1);

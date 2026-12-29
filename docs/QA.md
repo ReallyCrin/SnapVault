@@ -10,6 +10,8 @@ From the project root:
     cargo test --locked --test release_contract
     cargo run --locked -- --self-test
     cargo run --locked -- --ui-smoke
+    cargo run --locked -- --open-image-smoke
+
 
 The release-contract integration suite uses generated PNGs, simulated clipboard sequence numbers, and new temporary directories. It does not inspect the system clipboard or capture the desktop. The suite covers startup and pause baselines, duplicate notifications, repeat intentional captures, safe app-based grouping, collision-resistant writes, malformed images, out-of-library records, and non-destructive rename behavior.
 
@@ -28,7 +30,9 @@ Use a new Windows test user or disposable VM, with only synthetic images. Do not
 | Pause, copy a test image, then resume | No old/paused image appears. A new copy made *after* resume is captured. |
 | Rename a capture; try the name of another capture | Valid rename keeps file bytes intact. A collision doesn't overwrite either image. Path separators, reserved device names, and blank names fail safely. |
 | Open image and containing folder | Correct entries open in the default Windows handlers. No separate shell command accepts or executes the filename. |
-| Restart, inspect library and settings, quit | Captures remain accessible; preferences match documented behavior. Closing Nexus stops capture. No system Pictures/Screenshots files were moved or deleted. |
+| Restart, inspect library and settings, quit | Captures remain accessible. Closing the window hides to the tray, if available; **Quit Nexus** stops capture and exits. No system Pictures/Screenshots files are moved or deleted. |
+| Tray lifecycle and repeat launch | With the synthetic `--tray-demo` fixture, Close hides, Show restores, and Quit exits. Standard launch opens the existing window instead of creating a second capture worker. |
+| Windows startup and capture consent | Installed launch-at-sign-in is enabled by default. Background monitoring starts only if separately authorized; invalid or absent consent is paused. Uninstall removes startup and consent values, preserving the capture library. |
 | Look at a narrow window, then high-DPI Windows | Text and primary actions remain visible and usable. Scroll if needed; resize doesn't drop current selection. |
 | With keyboard only, select, rename and cancel | Visible focus, logical tab order, Enter confirms intended action, Escape cancels. Test Narrator and Windows high-contrast separately before claiming support. |
 | Check the release archive and application identity | Archive has the expected executable and license. Window title/icon, readme and visible controls say Nexus. If the release isn't Authenticode-signed, don't disable Windows security protections to run it. |

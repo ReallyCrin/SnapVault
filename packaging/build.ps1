@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.1',
     [switch]$SkipAppBuild,
     [switch]$SkipMsiValidation
 )
@@ -16,7 +16,7 @@ try {
     $toolsDir = Join-Path $root '.build\installer-tools'
     $wixDir = Join-Path $toolsDir 'wix314'
     $stage = Join-Path $root ('.build\package-' + [guid]::NewGuid().ToString('N'))
-    $dist = Join-Path $root 'dist'
+    $dist = Join-Path $root "dist\$Version"
     New-Item -ItemType Directory -Force -Path $stage,$dist,$toolsDir | Out-Null
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $payload = Join-Path $stage 'portable'
@@ -39,7 +39,7 @@ try {
     }
     $binary = Join-Path $meta.target_directory 'release\Nexus.exe'
     if (-not(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing Windows x64 binary: $binary" }
-    & (Join-Path $PSScriptRoot 'verify-pe.ps1') -Executable $binary
+    & (Join-Path $PSScriptRoot 'verify-pe.ps1') -Executable $binary -ExpectedVersion $Version
     $exeCopy=Join-Path $payload 'Nexus.exe'
     Copy-Item -LiteralPath $binary -Destination $exeCopy
     $lic=Join-Path $payload 'LICENSE.txt'

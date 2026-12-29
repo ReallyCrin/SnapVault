@@ -89,10 +89,12 @@ fn icon_data() -> egui::IconData {
         height: size as u32,
     }
 }
-pub fn run(controller: Controller, smoke: bool) -> eframe::Result<()> {
+pub fn run(mut controller: Controller, smoke: bool) -> eframe::Result<()> {
+    let background_requested = !smoke && std::env::args_os().any(|a| a == "--background");
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1120., 700.])
-        .with_min_inner_size([730., 490.])
+        .with_visible(!background_requested)
+        .with_inner_size([408., 540.])
+        .with_min_inner_size([360., 465.])
         .with_icon(icon_data());
     let options = eframe::NativeOptions {
         viewport,
@@ -116,11 +118,21 @@ pub fn run(controller: Controller, smoke: bool) -> eframe::Result<()> {
             s.spacing.button_padding = vec2(12., 6.);
             s.spacing.item_spacing = vec2(8., 7.);
             cc.egui_ctx.set_style(s);
-            Ok(Box::new(VaultUi::new(
-                controller,
-                smoke,
-                cc.egui_ctx.clone(),
-            )))
+            let tray_problem = if smoke {
+                None
+            } else {
+                controller.tray(cc).err()
+            };
+            if background_requested && !controller.has_tray() {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                cc.egui_ctx.request_repaint();
+            }
+            let mut app = VaultUi::new(controller, smoke, cc.egui_ctx.clone());
+            if let Some(e) = tray_problem {
+                app.note(format!("Tray unavailable: {e}"));
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -252,6 +264,13 @@ pub struct VaultUi {
     smoke_start: Instant,
     smoke_png: Option<PathBuf>,
     move_to_row: bool,
+    expanded: bool,
+    settings: bool,
+    startup_state: Option<bool>,
+    hide_on_start: bool,
+    hidden: bool,
+    quitting: bool,
+    monitoring_approved: bool,
 }
 impl VaultUi {
     fn new(ctrl: Controller, smoke: bool, ctx: egui::Context) -> Self {
@@ -272,6 +291,8 @@ impl VaultUi {
         } else {
             None
         };
+        let hide_on_start = !smoke && ctrl.has_tray() && ctrl.launch_in_background();
+        let monitoring_approved = ctrl.active();
         let mut app = Self {
             ctrl,
             records: vec![],
@@ -292,6 +313,13 @@ impl VaultUi {
             smoke_start: Instant::now(),
             smoke_png,
             move_to_row: false,
+            expanded: false,
+            settings: false,
+            startup_state: None,
+            hide_on_start,
+            hidden: false,
+            quitting: false,
+            monitoring_approved,
         };
         app.reload(true);
         app
@@ -361,7 +389,10 @@ impl VaultUi {
             return;
         }
         match self.ctrl.toggle() {
-            Ok(true) => self.note("Monitoring started. New image captures will be saved locally."),
+            Ok(true) => {
+                self.monitoring_approved = true;
+                self.note("Monitoring started. New image captures will be saved locally.");
+            }
             Ok(false) => self.note("Monitoring paused. Your existing images are unchanged."),
             Err(e) => self.note(format!("Could not change monitoring: {e}")),
         }
@@ -410,7 +441,7 @@ impl VaultUi {
     }
     fn header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("brand-bar")
-            .exact_height(63.)
+            .exact_height(if self.expanded { 63. } else { 53. })
             .frame(frame(DARK, egui::Margin::symmetric(20, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -418,7 +449,7 @@ impl VaultUi {
                     mark(ui.painter(), r.min, 32., LIME);
                     ui.add_space(2.);
                     ui.label(txt(APP_NAME, 26., LIGHT).strong());
-                    if ui.available_width() > 680. {
+                    if self.expanded && ui.available_width() > 680. {
                         ui.add_space(13.);
                         ui.label(mono("/   CAPTURE WORKSPACE", 11., SOFT));
                     }
@@ -443,7 +474,15 @@ impl VaultUi {
                                 self.consent = true
                             }
                         }
-                        if ui.available_width() > 110. {
+                        if self.expanded
+                            && ui
+                                .add(egui::Button::new(txt("Compact", 12., LIGHT)).frame(false))
+                                .on_hover_text("Return to compact utility")
+                                .clicked()
+                        {
+                            self.set_expanded(ctx, false);
+                        }
+                        if self.expanded && ui.available_width() > 160. {
                             ui.add_space(4.);
                             ui.label(txt(
                                 if on {
@@ -462,11 +501,11 @@ impl VaultUi {
     fn footer(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status-bar")
             .exact_height(30.)
-            .frame(frame(DARK, egui::Margin::symmetric(16, 0)))
+            .frame(frame(DARK, egui::Margin::symmetric(12, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let on = self.ctrl.active();
-                    let (r, _) = ui.allocate_exact_size(vec2(9., 10.), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(8., 10.), Sense::hover());
                     ui.painter()
                         .circle_filled(r.center(), 3., if on { LIME } else { SOFT });
                     let note = self
@@ -475,33 +514,263 @@ impl VaultUi {
                         .filter(|(_, t)| t.elapsed() < Duration::from_secs(9))
                         .map(|(s, _)| s.as_str())
                         .unwrap_or(if on {
-                            "Watching for new images."
+                            "Watching · Local only"
                         } else {
-                            "Monitoring is off. No clipboard images are being saved."
-                        });
+                            "Paused · Local only"
+                        })
+                        .to_owned();
+                    let reserve = if self.ctrl.has_tray() { 145. } else { 86. };
                     ui.allocate_ui_with_layout(
-                        vec2(ui.available_width() - 182., 20.),
+                        vec2((ui.available_width() - reserve).max(58.), 20.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.add(egui::Label::new(txt(note, 12., LIGHT)).truncate())
+                            ui.add(egui::Label::new(txt(&note, 11., LIGHT)).truncate())
                                 .on_hover_text(note);
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(egui::Button::new(mono("LICENSES", 10., LIME)).frame(false))
-                            .on_hover_text("Open bundled software licenses")
+                            .add(egui::Button::new(txt("Settings", 11., LIGHT)).frame(false))
+                            .on_hover_text("Startup, monitoring, and app options")
                             .clicked()
                         {
-                            if let Err(e) = self.ctrl.open_licenses() {
-                                self.note(format!("Could not open licenses: {e}"));
-                            }
+                            self.startup_state = if self.ctrl.has_tray() {
+                                match self.ctrl.startup_enabled() {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        self.note(format!("Could not read startup setting: {e}"));
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            self.settings = true;
                         }
-                        ui.label(mono("LOCAL ONLY", 10., SOFT));
+                        if self.ctrl.has_tray()
+                            && ui
+                                .add(egui::Button::new(txt("Hide", 11., LIME)).frame(false))
+                                .on_hover_text(
+                                    "Hide in system tray; monitoring stays in its current state",
+                                )
+                                .clicked()
+                        {
+                            self.hide(ctx);
+                        }
                     });
                 });
             });
     }
+
+    /// Small default surface: monitoring controls, the selected capture, and a
+    /// short scrollable history. Search and full-size viewing remain a click away.
+    fn compact(&mut self, ctx: &egui::Context) {
+        let path = self.current.clone();
+        self.viewer.show(path.as_deref(), ctx);
+        egui::CentralPanel::default()
+            .frame(frame(PAPER, egui::Margin::symmetric(16, 12)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(mono(
+                        if self.current == self.records.first().map(|r| r.path.clone()) {
+                            "LATEST CAPTURE"
+                        } else {
+                            "SELECTED CAPTURE"
+                        },
+                        10.,
+                        MUTED,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(format!("{} SAVED", self.records.len()), 10., MUTED));
+                    });
+                });
+                let name = path
+                    .as_deref()
+                    .map(file_name)
+                    .unwrap_or_else(|| "Ready when you are".into());
+                ui.add(egui::Label::new(txt(&name, 20., INK).strong()).truncate())
+                    .on_hover_text(&name);
+                let desc = self
+                    .selected()
+                    .map(|r| {
+                        format!(
+                            "{}  /  {} × {}  /  {}",
+                            r.app,
+                            r.width,
+                            r.height,
+                            date(r.created_at, "%H:%M")
+                        )
+                    })
+                    .unwrap_or_else(|| "Take a snip with Win + Shift + S.".into());
+                ui.add(egui::Label::new(txt(desc, 12., MUTED)).truncate());
+                let h = (ui.available_height() * 0.41).clamp(95., 158.);
+                let (r, res) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                paint_compact_stage(ui, r, &self.viewer, self.current.is_some());
+                if res.double_clicked() && self.current.is_some() {
+                    self.open_current(false)
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding.x = 8.;
+                    ui.add_enabled_ui(self.current.is_some(), |ui| {
+                        if action(ui, "Open", DARK, LIGHT, DARK)
+                            .on_hover_text("Open selected image")
+                            .clicked()
+                        {
+                            self.open_current(false)
+                        }
+                        if action(ui, "Rename", PAPER, INK, LINE)
+                            .on_hover_text("Rename capture (F2)")
+                            .clicked()
+                        {
+                            self.rename_current()
+                        }
+                        if action(ui, "Folder", PAPER, INK, LINE)
+                            .on_hover_text("Open selected capture's folder")
+                            .clicked()
+                        {
+                            self.open_current(true)
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(txt("Library", 12., FOCUS).strong()).frame(false),
+                            )
+                            .on_hover_text("Expand into searchable library")
+                            .clicked()
+                        {
+                            self.set_expanded(ctx, true)
+                        }
+                    });
+                });
+                rule(ui);
+                ui.horizontal(|ui| {
+                    ui.label(mono("RECENT CAPTURES", 10., MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(txt("Open library folder", 11., FOCUS))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            if let Err(e) = self.ctrl.open_folder(None) {
+                                self.note(format!("Could not open library: {e}"))
+                            }
+                        }
+                    });
+                });
+                if self.records.is_empty() {
+                    ui.add_space(5.);
+                    ui.label(txt("Nothing saved yet.", 14., INK).strong());
+                    ui.label(txt(
+                        "Start monitoring to keep your new captures organized by app.",
+                        12.,
+                        MUTED,
+                    ));
+                } else {
+                    let row = 35.;
+                    let h = ui.available_height().max(35.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("compact-history")
+                        .max_height(h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row, self.records.len(), |ui, range| {
+                            let mut chosen = None;
+                            for i in range {
+                                let c = &self.records[i];
+                                let on = Some(&c.path) == self.current.as_ref();
+                                let (r, resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), row),
+                                    Sense::click(),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    r,
+                                    3.,
+                                    if on {
+                                        C::from_rgb(226, 236, 220)
+                                    } else if resp.hovered() {
+                                        WHITE
+                                    } else {
+                                        PAPER
+                                    },
+                                );
+                                if on {
+                                    p.rect_filled(
+                                        Rect::from_min_size(r.min, vec2(3., r.height())),
+                                        1.,
+                                        C::from_rgb(53, 101, 66),
+                                    );
+                                }
+                                let name = file_name(&c.path);
+                                let stamp = date(c.created_at, "%H:%M");
+                                let clipped = ui.painter().with_clip_rect(Rect::from_min_max(
+                                    r.min + vec2(7., 0.),
+                                    r.max - vec2(45., 0.),
+                                ));
+                                clipped.text(
+                                    r.min + vec2(11., 3.),
+                                    Align2::LEFT_TOP,
+                                    &name,
+                                    F::proportional(13.),
+                                    INK,
+                                );
+                                clipped.text(
+                                    r.min + vec2(11., 18.),
+                                    Align2::LEFT_TOP,
+                                    &c.app,
+                                    F::proportional(10.),
+                                    MUTED,
+                                );
+                                p.text(
+                                    r.right_center() - vec2(8., 0.),
+                                    Align2::RIGHT_CENTER,
+                                    stamp,
+                                    F::monospace(10.),
+                                    MUTED,
+                                );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        on,
+                                        &name,
+                                    )
+                                });
+                                if resp.clicked() || resp.double_clicked() {
+                                    chosen = Some((c.path.clone(), resp.double_clicked()));
+                                }
+                                resp.on_hover_text(name);
+                            }
+                            if let Some((path, open)) = chosen {
+                                self.current = Some(path);
+                                if open {
+                                    self.open_current(false);
+                                }
+                            }
+                        });
+                }
+            });
+    }
+    fn set_expanded(&mut self, ctx: &egui::Context, expanded: bool) {
+        if self.expanded == expanded {
+            return;
+        }
+        self.expanded = expanded;
+        if expanded {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(730., 490.)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1120., 700.)));
+        } else {
+            self.filter.clear();
+            self.app = None;
+            self.refilter();
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(360., 465.)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(408., 540.)));
+        }
+    }
+
     fn library(&mut self, ctx: &egui::Context) {
         let ww = ctx.screen_rect().width();
         egui::SidePanel::left("library").resizable(false).exact_width((ww*0.30).clamp(230.,360.)).frame(frame(WHITE,egui::Margin::symmetric(15,15))).show(ctx,|ui|{
@@ -617,12 +886,109 @@ impl VaultUi {
                 });
             });
     }
+    fn hide(&mut self, ctx: &egui::Context) {
+        if self.ctrl.has_tray() {
+            self.settings = false;
+            self.rename = None;
+            self.consent = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
+    }
+    fn show(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        if self.ctrl.active() {
+            let _ = self.ctrl.toggle();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    fn handle_lifecycle(&mut self, ctx: &egui::Context) {
+        while let Some(cmd) = self.ctrl.tray_action() {
+            match cmd {
+                crate::tray::TrayAction::Show => self.show(ctx),
+                crate::tray::TrayAction::Toggle => {
+                    self.show(ctx);
+                    // Tray resumes only via the ordinary consent flow when
+                    // the controller signals that prior consent is absent.
+                    if !self.ctrl.active() {
+                        self.folder_choice = self.ctrl.watch_folder();
+                        self.consent = true;
+                    }
+                }
+                crate::tray::TrayAction::Quit => {
+                    self.quit(ctx);
+                    return;
+                }
+            }
+        }
+        if self.hide_on_start {
+            self.hide_on_start = false;
+            self.hide(ctx);
+        }
+        if !self.quitting && self.ctrl.has_tray() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide(ctx);
+        }
+    }
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings {
+            return;
+        }
+        let mut close = false;
+        let mut hide = false;
+        let mut quit = false;
+        egui::Modal::new(egui::Id::new("utility-settings")).show(ctx,|ui|{
+            ui.set_max_width((ctx.screen_rect().width()-46.).min(400.));
+            ui.label(mono("NEXUS / OPTIONS",10.,MUTED));ui.heading("Settings");
+            let mut startup=self.startup_state.unwrap_or(false);
+            if ui.add_enabled(self.startup_state.is_some(),egui::Checkbox::new(&mut startup,"Launch at Windows sign-in")).changed(){
+                match self.ctrl.set_startup_enabled(startup){Ok(())=>self.startup_state=Some(startup),Err(e)=>self.note(format!("Startup setting failed: {e}"))}
+            }
+            let mut auto=self.ctrl.monitor_at_startup();
+            // Enabling this requires fresh, explicit capture consent. Turning
+            // it off is always allowed if the setting was previously on.
+            if ui.add_enabled((startup&&(self.monitoring_approved||self.ctrl.active()))||auto,egui::Checkbox::new(&mut auto,"Resume capture at sign-in")).changed(){
+                if let Err(e)=self.ctrl.set_monitor_at_startup(auto){self.note(format!("Auto-monitoring setting failed: {e}"));}
+            }
+            ui.label(txt("Starting the app and monitoring your images are separate choices. Launch-at-login will open in the tray.",12.,MUTED));
+            if !self.monitoring_approved&&!self.ctrl.active()&&!auto{ui.label(txt("Start monitoring first to authorize automatic capture.",11.,MUTED));}
+            rule(ui);
+            if self.ctrl.has_tray(){ui.label(txt("Closing the window hides Nexus. The tray icon can restore it, change monitoring, or quit.",12.,MUTED));}
+            else{ui.label(txt("System tray access is unavailable. Closing exits Nexus.",12.,MUTED));}
+            ui.horizontal(|ui|{
+                if ui.small_button("Software licenses").clicked(){if let Err(e)=self.ctrl.open_licenses(){self.note(format!("Could not open licenses: {e}"));}}
+            });
+            let note=self.message.as_ref().filter(|(_,t)|t.elapsed()<Duration::from_secs(9)).map(|(s,_)|s.clone());
+            if let Some(n)=note{ui.label(txt(n,11.,MUTED));}
+            ui.horizontal_wrapped(|ui|{
+                close=action(ui,"Done",DARK,LIGHT,DARK).clicked();
+                if self.ctrl.has_tray(){hide=action(ui,"Hide to tray",PAPER,INK,LINE).clicked();}
+                quit=action(ui,"Quit Nexus",PAPER,INK,LINE).clicked();
+            });
+        });
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings = false;
+        }
+        if hide {
+            self.hide(ctx);
+        }
+        if quit {
+            self.quit(ctx);
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.consent {
             let mut ok = false;
             let mut cancel = false;
             egui::Modal::new(egui::Id::new("privacy-dialog")).show(ctx,|ui|{
-                ui.set_max_width(420.);ui.label(mono("MONITORING PERMISSION",11.,MUTED));ui.heading("What gets saved?");
+                ui.set_max_width((ctx.screen_rect().width()-52.).min(420.));ui.label(mono("MONITORING PERMISSION",11.,MUTED));ui.heading("What gets saved?");
                 ui.label("Nexus saves new images from your clipboard while monitoring is on. This includes Win + Shift + S snips and other copied images, which may be sensitive.");
                 ui.checkbox(&mut self.folder_choice,"Also copy new PNG files from Pictures\\Screenshots"); ui.label(txt("Optional. Existing files are skipped. Your original screenshots are never moved or deleted.",12.,MUTED)); ui.add_space(5.); ui.label(mono("SAVED LOCALLY IN",10.,MUTED));
                 ui.label(txt(self.ctrl.root_dir().display().to_string(),12.,MUTED));
@@ -739,6 +1105,55 @@ fn save_smoke(path: &Path, img: &egui::ColorImage) -> io::Result<()> {
         )
         .map_err(io::Error::other)
 }
+fn paint_compact_stage(ui: &egui::Ui, r: Rect, view: &Viewer, selected: bool) {
+    let p = ui.painter().with_clip_rect(r);
+    p.rect_filled(r, 4., STAGE);
+    if let Some(t) = &view.tex {
+        let safe = r.shrink(6.);
+        let orig = t.size_vec2();
+        let scale = (safe.width() / orig.x).min(safe.height() / orig.y).min(1.);
+        let d = Rect::from_center_size(safe.center(), orig * scale);
+        p.rect_filled(d, 0., C::from_rgb(201, 203, 197));
+        p.image(
+            t.id(),
+            d,
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            C::WHITE,
+        );
+        return;
+    }
+    let text = if view.problem.is_some() {
+        "Preview unavailable"
+    } else if selected {
+        "Loading image…"
+    } else {
+        "Your next capture appears here"
+    };
+    let c = r.center();
+    let box_rect = Rect::from_center_size(c - vec2(0., 16.), vec2(38., 28.));
+    p.rect_stroke(
+        box_rect,
+        3.,
+        Stroke::new(1.2_f32, SOFT),
+        egui::StrokeKind::Inside,
+    );
+    p.add(egui::Shape::line(
+        vec![
+            box_rect.left_bottom() + vec2(4., -5.),
+            box_rect.left_top() + vec2(15., 12.),
+            box_rect.right_bottom() - vec2(7., 6.),
+        ],
+        Stroke::new(1.4_f32, LIME),
+    ));
+    p.text(
+        c + vec2(0., 15.),
+        Align2::CENTER_CENTER,
+        text,
+        F::proportional(12.),
+        SOFT,
+    );
+}
+
 fn paint_stage(ui: &egui::Ui, r: Rect, view: &Viewer, selected: bool, empty_library: bool) {
     let p = ui.painter().with_clip_rect(r);
     p.rect_filled(r, 3., STAGE);
@@ -854,6 +1269,10 @@ fn paint_stage(ui: &egui::Ui, r: Rect, view: &Viewer, selected: bool, empty_libr
 }
 impl eframe::App for VaultUi {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_lifecycle(ctx);
+        if self.quitting {
+            return;
+        }
         let messages = self.ctrl.poll_updates();
         if !messages.is_empty() {
             self.reload(true);
@@ -861,8 +1280,13 @@ impl eframe::App for VaultUi {
                 self.note(last.clone());
             }
         }
-        if self.rename.is_none() && !self.consent {
+        if self.hidden {
+            ctx.request_repaint_after(Duration::from_millis(800));
+            return;
+        }
+        if self.rename.is_none() && !self.consent && !self.settings {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                self.set_expanded(ctx, true);
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("vault-search")));
             }
             if !ctx.wants_keyboard_input() {
@@ -879,9 +1303,14 @@ impl eframe::App for VaultUi {
         }
         self.header(ctx);
         self.footer(ctx);
-        self.library(ctx);
-        self.inspector(ctx);
+        if self.expanded && ctx.screen_rect().width() >= 700. {
+            self.library(ctx);
+            self.inspector(ctx);
+        } else {
+            self.compact(ctx);
+        }
         self.dialogs(ctx);
+        self.settings_dialog(ctx);
         self.smoke_frame(ctx);
         ctx.request_repaint_after(Duration::from_millis(if self.ctrl.active() {
             250
@@ -936,9 +1365,14 @@ mod ui_tests {
             |ctx| {
                 a.header(ctx);
                 a.footer(ctx);
-                a.library(ctx);
-                a.inspector(ctx);
+                if a.expanded && ctx.screen_rect().width() >= 700. {
+                    a.library(ctx);
+                    a.inspector(ctx);
+                } else {
+                    a.compact(ctx);
+                }
                 a.dialogs(ctx);
+                a.settings_dialog(ctx);
             },
         )
         .shapes
@@ -966,18 +1400,18 @@ mod ui_tests {
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            paint(a, ctx, vec![egui::Event::PointerMoved(p), e], 1120., 700.);
+            paint(a, ctx, vec![egui::Event::PointerMoved(p), e], 408., 540.);
         }
     }
     #[test]
     fn start_prompts_for_consent_and_cancel_stays_off() {
         let (_fixture, mut a, ctx) = fixture(false);
-        let shapes = paint(&mut a, &ctx, vec![], 1120., 700.);
+        let shapes = paint(&mut a, &ctx, vec![], 408., 540.);
         assert!(!a.ctrl.active());
         assert!(!a.ctrl.watch_folder());
         click(&mut a, &ctx, label(&shapes, "Start monitoring"));
         assert!(a.consent);
-        let shapes = paint(&mut a, &ctx, vec![], 1120., 700.);
+        let shapes = paint(&mut a, &ctx, vec![], 408., 540.);
         label(&shapes, "What gets saved?");
         click(&mut a, &ctx, label(&shapes, "Cancel"));
         assert!(!a.consent);
@@ -992,6 +1426,7 @@ mod ui_tests {
         a.refilter();
         assert_eq!(a.visible.len(), 1);
         assert_eq!(file_name(&a.selected().unwrap().path), "Orbit study.png");
+        a.expanded = true;
         let shapes = paint(&mut a, &ctx, vec![], 730., 490.);
         let safe = Rect::from_min_size(Pos2::ZERO, vec2(730., 490.));
         for s in [
@@ -1014,5 +1449,46 @@ mod ui_tests {
         a.refilter();
         assert_eq!(a.visible.len(), 1);
         assert_eq!(a.selected().unwrap().app, "Notebook");
+    }
+    #[test]
+    fn compact_default_keeps_core_actions_and_expands_library() {
+        let (_fixture, mut a, ctx) = fixture(true);
+        assert!(!a.expanded);
+        let shapes = paint(&mut a, &ctx, vec![], 360., 465.);
+        let safe = Rect::from_min_size(Pos2::ZERO, vec2(360., 465.));
+        for s in [
+            "Open",
+            "Rename",
+            "Folder",
+            "Start monitoring",
+            "Library",
+            "Settings",
+            "Open library folder",
+        ] {
+            assert!(
+                safe.contains(label(&shapes, s)),
+                "{s} clipped in compact viewport"
+            );
+        }
+        let shapes = paint(&mut a, &ctx, vec![], 408., 540.);
+        click(&mut a, &ctx, label(&shapes, "Library"));
+        assert!(a.expanded);
+        let shapes = paint(&mut a, &ctx, vec![], 1120., 700.);
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, vec2(1120., 700.)).contains(label(&shapes, "Compact"))
+        );
+    }
+    #[test]
+    fn demo_settings_do_not_authorize_startup() {
+        let (_fixture, mut a, ctx) = fixture(false);
+        let shapes = paint(&mut a, &ctx, vec![], 408., 540.);
+        click(&mut a, &ctx, label(&shapes, "Settings"));
+        assert!(a.settings);
+        assert!(a.startup_state.is_none());
+        assert!(!a.ctrl.monitor_at_startup());
+        let shapes = paint(&mut a, &ctx, vec![], 408., 540.);
+        click(&mut a, &ctx, label(&shapes, "Done"));
+        assert!(!a.settings);
+        assert!(!a.ctrl.active());
     }
 }

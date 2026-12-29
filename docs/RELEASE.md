@@ -17,11 +17,11 @@ The release build places the standalone binary at `target/release/Nexus.exe`. Fr
 powershell -NoProfile -File .\packaging\build.ps1
 ```
 
-The packager uses the WiX toolset. The intended output under `dist/` is `Nexus.exe`, `Nexus-1.0.0-x64.msi`, `Nexus-1.0.0-portable-x64.zip`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`, and `SHA256SUMS.txt`. The installer targets `%LOCALAPPDATA%\Programs\Crin\Nexus`; leave user settings and captures outside that directory. The portable executable and MSI are not signed unless a release signer signs them separately. If signing happens, recompute checksums from the signed artifacts.
+The packager uses the WiX toolset. The intended output under `dist/1.0.1/` is `Nexus.exe`, `Nexus-1.0.1-x64.msi`, `Nexus-1.0.1-portable-x64.zip`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`, and `SHA256SUMS.txt`. The installer targets `%LOCALAPPDATA%\Programs\Crin\Nexus`; leave user settings and captures outside that directory. The portable executable and MSI are not signed unless a release signer signs them separately. If signing happens, recompute checksums from the signed artifacts.
 
 ## Verify the candidate
 
-Follow the [Windows QA guide](QA.md) and keep test evidence for this exact revision. Test the installed app, not only the development build. Run the installer from a clean Windows account or VM, open it from Start, make a synthetic capture, close, and uninstall. Verify the PNG is still there. Also test the standalone binary without a developer toolchain installed. Don't mark untested Windows, display-scale, or assistive-technology cases as passing.
+Follow the [Windows QA guide](QA.md) and keep test evidence for this exact revision. Test the installed app, not only the development build. Run the installer from a clean Windows account or VM, open it from Start, make a synthetic capture, close, and uninstall. Verify the PNG is still there. For the 1.0.1 installer, inspect its app-owned sign-in entry. Confirm the installed app remains paused by default. Enable automatic capture only on an isolated test account after explicit consent, check that background capture starts only when requested, and disable it again. Confirm Settings can disable startup, Start and the notification-area icon open a usable panel without creating a second worker, and Quit ends the background process. Test the native image-open action against default Paint/Photos handlers and a missing association without changing the user's file-association defaults. Uninstall removes the installed sign-in entry and shortcuts while leaving captures intact. Also test the standalone binary without a developer toolchain installed. Don't mark untested Windows, display-scale, or assistive-technology cases as passing.
 
 ## Audit third-party notices
 
