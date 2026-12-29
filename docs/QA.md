@@ -11,6 +11,8 @@ From the project root:
     cargo run --locked -- --self-test
     cargo run --locked -- --ui-smoke
     cargo run --locked -- --open-image-smoke
+    cargo build --locked --release
+    powershell -NoProfile -File .\packaging\test-tray.ps1
 
 
 The release-contract integration suite uses generated PNGs, simulated clipboard sequence numbers, and new temporary directories. It does not inspect the system clipboard or capture the desktop. The suite covers startup and pause baselines, duplicate notifications, repeat intentional captures, safe app-based grouping, collision-resistant writes, malformed images, out-of-library records, and non-destructive rename behavior.
@@ -23,8 +25,9 @@ Use a new Windows test user or disposable VM, with only synthetic images. Do not
 |---|---|
 | Launch with a synthetic image already on the clipboard | Monitoring starts off. Existing images aren't imported on startup or when monitoring is first enabled. The status and destination are clear. |
 | Enable capture, then copy a small test image from Paint | One local PNG appears, with dimensions and a usable preview. The folder/group names the application, not a private document title. |
-| Take a region snip with Win+Shift+S in Paint | Once the snip is copied, exactly one image appears. It is attributed to Paint if available, not the snipping overlay or Nexus. A canceled snip creates no capture. |
-| Enable the optional Windows screenshot-folder import | Only new, complete top-level PNGs are copied. Files present before enabling or made while paused are skipped. Originals stay where Windows saved them; no recursion or importing the Nexus library itself. |
+| Take region snips in Paint and another application with Win+Shift+S | Exactly one image per snip appears automatically in distinct app-named folders under Pictures/Nexus. If the last external foreground app is reliably identified, it determines the executable/friendly app group. Nexus and Windows snip overlays are not destinations. A canceled snip creates no capture. |
+| Take a snip when no reliable external foreground app is identifiable | Capture still saves under Unknown app; it is never labeled using a document or private window title. |
+| Enable the optional Windows screenshot-folder import | Only new, complete top-level PNGs are copied. Files present before enabling or made while paused are skipped. Originals stay where Windows saved them; no recursion or importing the Nexus library itself. If a later file import cannot resolve the original application, it appears in the unknown-app group. |
 | Copy a second image, then text or a file list | Only the image produces a capture. Text and file paths never become records. |
 | Copy the same picture twice on purpose | One capture per new clipboard event, not one per timer tick; separate intentional copies are preserved. |
 | Pause, copy a test image, then resume | No old/paused image appears. A new copy made *after* resume is captured. |

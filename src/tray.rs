@@ -148,6 +148,10 @@ mod windows {
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn IsWindow(hwnd: Hwnd) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const c_void, erase: i32) -> i32;
+        fn RedrawWindow(hwnd: Hwnd, rect: *const c_void, region: Handle, flags: u32) -> i32;
         fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
@@ -179,6 +183,17 @@ mod windows {
     #[link(name = "shell32")]
     extern "system" {
         fn Shell_NotifyIconW(message: u32, data: *mut NotifyData) -> i32;
+    }
+
+    // A recreated eframe window can invalidate the original HWND. Never
+    // act on a recycled handle belonging to another process.
+    fn own_window(hwnd: Hwnd) -> bool {
+        let mut pid = 0;
+        unsafe {
+            IsWindow(hwnd) != 0
+                && GetWindowThreadProcessId(hwnd as *mut c_void, &mut pid) != 0
+                && pid == std::process::id()
+        }
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -252,16 +267,61 @@ mod windows {
                 }
             }
         }
+        // Synthetic-fixture-only diagnostics. The normal app never writes
+        // capture or process telemetry to this file.
+        fn fixture_trace(&self, line: std::fmt::Arguments<'_>) {
+            use std::{io::Write, os::windows::fs::MetadataExt};
+            if !self.fixture_mode {
+                return;
+            }
+            let Some(path) = std::env::var_os("NEXUS_TRAY_SMOKE_LOG").map(std::path::PathBuf::from)
+            else {
+                return;
+            };
+            let temp = std::fs::canonicalize(std::env::temp_dir()).ok();
+            let parent = path.parent().and_then(|p| std::fs::canonicalize(p).ok());
+            if !path.is_absolute()
+                || !parent.zip(temp).is_some_and(|(p, t)| p.starts_with(t))
+                || !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+            {
+                return;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return;
+            };
+            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+                return;
+            }
+            if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&path) {
+                let _ = writeln!(log, "{line}");
+            }
+        }
         fn dispatch(&self, hwnd: Hwnd, action: TrayAction) {
+            self.fixture_trace(format_args!("tray received {action:?}"));
             // Never unwind through a Win32 callback.
             let show =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.handler)(action)))
                     .unwrap_or(false);
-            if show && unsafe { IsWindow(self.main_hwnd) } != 0 {
-                unsafe {
-                    ShowWindowAsync(self.main_hwnd, 9); // SW_RESTORE
-                    SetForegroundWindow(self.main_hwnd);
-                }
+            let valid = own_window(self.main_hwnd);
+            if show && valid {
+                // SW_SHOW is explicit for a hidden (not minimized) winit
+                // viewport. SW_RESTORE is reserved for iconic windows, so
+                // merely revealing a normal/maximized window does not resize.
+                let visible_before = unsafe { IsWindowVisible(self.main_hwnd) };
+                let iconic = unsafe { IsIconic(self.main_hwnd) } != 0;
+                let rc = unsafe { ShowWindowAsync(self.main_hwnd, if iconic { 9 } else { 5 }) };
+                let focus = unsafe { SetForegroundWindow(self.main_hwnd) };
+                let invalidate = unsafe { InvalidateRect(self.main_hwnd, ptr::null(), 0) };
+                // Schedule paint, never synchronously call the main
+                // thread while it might be waiting for this tray thread.
+                let redraw = unsafe {
+                    RedrawWindow(self.main_hwnd, ptr::null(), 0, 0x0001 | 0x0080 | 0x0400)
+                };
+                self.fixture_trace(format_args!("tray {action:?}: valid={valid} visible_before={visible_before} iconic={iconic} show={rc} focus={focus} invalidate={invalidate} redraw={redraw} visible_now={}",unsafe{IsWindowVisible(self.main_hwnd)}));
+            } else {
+                self.fixture_trace(format_args!("tray {action:?}: show={show} valid={valid}"));
             }
             self.ctx.request_repaint();
             if unsafe { IsWindow(hwnd) } != 0 {
@@ -335,7 +395,8 @@ mod windows {
         if msg == WM_NCCREATE {
             let create = &*(lparam as *const CreateStruct);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.params as isize);
-            return 1;
+            // Default initialization establishes the window title for FindWindowW.
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
         if data.is_null() {
@@ -514,7 +575,7 @@ mod windows {
             active: Arc<AtomicBool>,
             handler: Box<dyn Fn(TrayAction) -> bool + Send + 'static>,
         ) -> io::Result<Self> {
-            if unsafe { IsWindow(main_hwnd) } == 0 {
+            if !own_window(main_hwnd) {
                 return Err(io::Error::other(
                     "Nexus window unavailable for tray controls.",
                 ));
@@ -541,9 +602,11 @@ mod windows {
     }
     impl Drop for Tray {
         fn drop(&mut self) {
-            unsafe {
-                PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
-                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            if own_window(self.hwnd) {
+                unsafe {
+                    PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
+                    PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+                }
             }
             if let Some(t) = self.thread.take() {
                 let _ = t.join();

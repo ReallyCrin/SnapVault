@@ -188,14 +188,134 @@ fn encode_pixels(bytes: &[u8], kind: Format) -> io::Result<Vec<u8>> {
     Ok(out.0)
 }
 
+// Recognizable labels for common applications; only an executable
+// basename is used, never document text, a title, or a command line.
+fn process_label(name: &str) -> Option<String> {
+    let name = name.trim();
+    let name = if name.to_ascii_lowercase().ends_with(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty()
+        || matches!(
+            lower.as_str(),
+            "unknown"
+                | "unknown app"
+                | "nexus"
+                | "snapvault"
+                | "snapvault-core"
+                | "snippingtool"
+                | "screenclippinghost"
+                | "screensketch"
+                | "snipandsketch"
+                | "explorer"
+                | "shellexperiencehost"
+                | "shellhost"
+                | "startmenuexperiencehost"
+                | "searchhost"
+                | "searchapp"
+                | "searchui"
+                | "applicationframehost"
+                | "runtimebroker"
+                | "textinputhost"
+                | "ctfmon"
+                | "dwm"
+                | "sihost"
+                | "taskhostw"
+                | "clipboarduserservice"
+                | "rdpclip"
+                | "gamebar"
+                | "gamebarftserver"
+                | "gamebarpresencewriter"
+                | "sharex"
+                | "greenshot"
+                | "lightshot"
+                | "flameshot"
+                | "screenpresso"
+                | "screenrec"
+                | "capturepicker"
+                | "systemsettingsbroker"
+                | "lockapp"
+                | "logonui"
+        )
+    {
+        return None;
+    }
+    let label = match lower.as_str() {
+        "chrome" => "Chrome",
+        "msedge" => "Edge",
+        "firefox" => "Firefox",
+        "helium" => "Helium",
+        "brave" => "Brave",
+        "opera" => "Opera",
+        "vivaldi" => "Vivaldi",
+        "arc" => "Arc",
+        "zen" => "Zen Browser",
+        "discord" | "discordcanary" | "discordptb" => "Discord",
+        "robloxplayerbeta" | "robloxplayerlauncher" => "Roblox",
+        "robloxstudiobeta" | "robloxstudiolauncher" => "Roblox Studio",
+        "mspaint" | "paintapp" => "Paint",
+        "microsoft.photos" | "photos" => "Photos",
+        "code" | "code - insiders" => "Visual Studio Code",
+        "devenv" => "Visual Studio",
+        "notepad" => "Notepad",
+        "notepad++" => "Notepad Plus Plus",
+        "steam" | "steamwebhelper" => "Steam",
+        "epicgameslauncher" => "Epic Games Launcher",
+        "obs" | "obs64" => "OBS Studio",
+        "windowsterminal" => "Windows Terminal",
+        "powershell" | "pwsh" => "PowerShell",
+        "cmd" => "Command Prompt",
+        "winword" => "Word",
+        "excel" => "Excel",
+        "powerpnt" => "PowerPoint",
+        "onenote" => "OneNote",
+        "outlook" => "Outlook",
+        "telegram" => "Telegram",
+        "whatsapp" => "WhatsApp",
+        "slack" => "Slack",
+        "teams" | "ms-teams" => "Teams",
+        "valorant" | "valorant-win64-shipping" => "VALORANT",
+        "gta5" => "GTA V",
+        "gta6" => "GTA VI",
+        _ => name,
+    };
+    Some(label.to_owned())
+}
+
+#[derive(Default)]
+struct Attribution {
+    last: Option<(String, std::time::Instant)>,
+}
+impl Attribution {
+    fn sample(&mut self, process: Option<&str>, now: std::time::Instant) -> String {
+        // Overlay, shell, self and temporarily unavailable process lookups
+        // must not overwrite a recent real app.
+        if let Some(label) = process.and_then(process_label) {
+            self.last = Some((label.clone(), now));
+            return label;
+        }
+        self.last
+            .as_ref()
+            .filter(|(_, t)| now.saturating_duration_since(*t) < std::time::Duration::from_secs(60))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| "Unknown app".into())
+    }
+    fn clipboard_source(owner: Option<&str>, sampled: &str) -> String {
+        // A real owner is useful for direct image copies. Snipping Tool
+        // and system brokers are not the app being photographed.
+        owner
+            .and_then(process_label)
+            .unwrap_or_else(|| sampled.to_owned())
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::{
-        ffi::c_void,
-        ptr::null_mut,
-        time::{Duration, Instant},
-    };
+    use std::{ffi::c_void, ptr::null_mut, time::Instant};
 
     type Handle = *mut c_void;
 
@@ -208,6 +328,7 @@ mod platform {
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
         fn GetClipboardSequenceNumber() -> u32;
         fn GetForegroundWindow() -> Handle;
+        fn GetClipboardOwner() -> Handle;
         fn GetWindowThreadProcessId(hwnd: Handle, pid: *mut u32) -> u32;
     }
     #[link(name = "kernel32")]
@@ -298,12 +419,44 @@ mod platform {
         }
     }
 
+    /// Use only the authorized foreground/clipboard-owner HWND. Never
+    /// enumerate unrelated processes or inspect their titles/command lines.
+    fn window_process(hwnd: Handle) -> Option<String> {
+        let mut pid = 0;
+        if hwnd.is_null()
+            || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
+            || pid == 0
+            || pid == std::process::id()
+        {
+            return None;
+        }
+        let raw = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
+        if raw.is_null() {
+            return None;
+        }
+        let proc = Process(raw);
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(proc.0, 0, buf.as_mut_ptr(), &mut len) } == 0
+            || len as usize > buf.len()
+        {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        // Full executable path is transient; only its basename survives.
+        let base = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.to_owned())
+        }
+    }
+
     pub struct NativeSource {
         png: u32,
         exclude: u32,
         history: u32,
-        last_process: Option<(u32, String)>,
-        last_app: Option<(String, Instant)>,
+        attribution: Attribution,
     }
     impl NativeSource {
         pub fn new() -> io::Result<Self> {
@@ -311,73 +464,29 @@ mod platform {
                 png: register("PNG")?,
                 exclude: register("ExcludeClipboardContentFromMonitorProcessing")?,
                 history: register("CanIncludeInClipboardHistory")?,
-                last_process: None,
-                last_app: None,
+                attribution: Attribution::default(),
             })
         }
         pub fn sequence(&self) -> u32 {
             unsafe { GetClipboardSequenceNumber() }
         }
-        /// Call when resuming to avoid attributing a snip to a previous session.
+        /// Reset on each explicit resume; do not carry over previous sessions.
         pub fn reset_attribution(&mut self) {
-            self.last_app = None;
-            self.last_process = None;
+            self.attribution = Attribution::default();
         }
 
-        /// Best effort: process executable basename only. Sample while armed;
-        /// a transient Snipping Tool overlay can then use the previous app.
+        /// Best effort: foreground process basename; recent legitimate
+        /// external app retained during a snipping overlay or utility focus.
         pub fn foreground_app(&mut self) -> String {
-            let mut pid = 0;
-            let hwnd = unsafe { GetForegroundWindow() };
-            if hwnd.is_null()
-                || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
-                || pid == 0
-            {
-                return "Unknown".into();
-            }
-            let name = match self.last_process.as_ref() {
-                Some((previous, name)) if *previous == pid => name.clone(),
-                _ => {
-                    let raw = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION only.
-                    if raw.is_null() {
-                        return "Unknown".into();
-                    }
-                    let proc = Process(raw);
-                    let mut buf = vec![0u16; 32_768];
-                    let mut len = buf.len() as u32;
-                    if unsafe { QueryFullProcessImageNameW(proc.0, 0, buf.as_mut_ptr(), &mut len) }
-                        == 0
-                    {
-                        return "Unknown".into();
-                    }
-                    let path = String::from_utf16_lossy(&buf[..len as usize]);
-                    let base = path.rsplit(['\\', '/']).next().unwrap_or("Unknown");
-                    let name = if base.to_ascii_lowercase().ends_with(".exe") {
-                        &base[..base.len() - 4]
-                    } else {
-                        base
-                    };
-                    if name.is_empty() {
-                        return "Unknown".into();
-                    }
-                    let name = name.to_string();
-                    self.last_process = Some((pid, name.clone()));
-                    name
-                }
-            };
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "snippingtool" | "screenclippinghost" | "screensketch"
-            ) {
-                self.last_app
-                    .as_ref()
-                    .filter(|(_, t)| t.elapsed() < Duration::from_secs(60))
-                    .map(|(s, _)| s.clone())
-                    .unwrap_or_else(|| "Unknown".into())
-            } else {
-                self.last_app = Some((name.clone(), Instant::now()));
-                name
-            }
+            let process = window_process(unsafe { GetForegroundWindow() });
+            self.attribution.sample(process.as_deref(), Instant::now())
+        }
+
+        /// Call only after reading a stable new image. No clipboard payload
+        /// is read here; attribution considers only its owner's executable.
+        pub fn clipboard_app(&mut self, sampled: &str) -> String {
+            let owner = window_process(unsafe { GetClipboardOwner() });
+            Attribution::clipboard_source(owner.as_deref(), sampled)
         }
 
         /// Read only PNG or device-independent bitmap data, and only when the
@@ -422,9 +531,12 @@ impl NativeSource {
         0
     }
     pub fn foreground_app(&mut self) -> String {
-        "Unknown".into()
+        "Unknown app".into()
     }
     pub fn reset_attribution(&mut self) {}
+    pub fn clipboard_app(&mut self, sampled: &str) -> String {
+        sampled.into()
+    }
     pub fn read_png(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
@@ -433,6 +545,51 @@ impl NativeSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attribution_ignores_utility_and_overlay_until_cache_expires() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let after = |n| t + Duration::from_secs(n);
+        let mut a = Attribution::default();
+        assert_eq!(a.sample(Some("Nexus.exe"), t), "Unknown app");
+        assert_eq!(a.sample(Some("chrome.exe"), after(1)), "Chrome");
+        for (i, name) in [
+            "ScreenClippingHost.EXE",
+            "Nexus",
+            "SnippingTool.exe",
+            "explorer.exe",
+            "ShellExperienceHost.exe",
+            "SnapVault",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(a.sample(Some(name), after(i as u64 + 2)), "Chrome");
+        }
+        assert_eq!(a.sample(None, after(8)), "Chrome");
+        assert_eq!(a.sample(Some("DiscordCanary.exe"), after(10)), "Discord");
+        assert_eq!(
+            a.sample(Some("ScreenClippingHost.exe"), after(69)),
+            "Discord"
+        );
+        assert_eq!(a.sample(Some("Nexus.exe"), after(70)), "Unknown app");
+        a = Attribution::default(); // new monitoring session, no stale history
+        assert_eq!(a.sample(Some("SnippingTool.exe"), after(71)), "Unknown app");
+        assert_eq!(a.sample(Some("SomeEditor.exe"), after(72)), "SomeEditor");
+        assert_eq!(
+            Attribution::clipboard_source(Some("mspaint.exe"), "Chrome"),
+            "Paint"
+        );
+        assert_eq!(
+            Attribution::clipboard_source(Some("ScreenClippingHost.exe"), "Chrome"),
+            "Chrome"
+        );
+        assert_eq!(
+            Attribution::clipboard_source(Some("Nexus.exe"), "Unknown app"),
+            "Unknown app"
+        );
+        assert_eq!(Attribution::clipboard_source(None, "Roblox"), "Roblox");
+    }
     // Two rows of 24-bit BGR, padded to 4-byte boundaries as required by DIB.
     fn dib(top_down: bool) -> Vec<u8> {
         let mut b = vec![0; 40];

@@ -305,3 +305,43 @@ fn fixture_cannot_enable_or_disable_real_startup_or_monitoring() {
     assert!(!c.active());
     assert!(!c.monitor_at_startup());
 }
+
+#[test]
+fn app_organization_creates_readable_separate_named_folders_and_retains_metadata() {
+    let tmp = Scratch::new();
+    let vault = tmp.vault();
+    vault.ensure_root().unwrap();
+    let manually_named_group = vault.root_dir().join("Chrome");
+    fs::create_dir(&manually_named_group).unwrap();
+    let untouched = manually_named_group.join("Existing manual screenshot.png");
+    let original = png(44);
+    fs::write(&untouched, &original).unwrap();
+
+    for (i, app) in ["Chrome", "Discord", "Roblox"].into_iter().enumerate() {
+        let capture = vault.save_png(&png(50 + i as u8), app).unwrap();
+        assert_eq!(capture.app, app);
+        assert_eq!(capture.path.parent().unwrap(), vault.root_dir().join(app));
+        assert_eq!((capture.width, capture.height), (8, 4));
+        assert_inside(&capture.path, vault.root_dir());
+    }
+    let reopened = tmp.vault().records().unwrap();
+    assert_eq!(reopened.len(), 3, "only Nexus-managed captures should be indexed");
+    for app in ["Chrome", "Discord", "Roblox"] {
+        let stored = reopened.iter().find(|c| c.app == app).unwrap();
+        assert_eq!(stored.path.parent().unwrap(), vault.root_dir().join(app));
+    }
+    assert_eq!(fs::read(&untouched).unwrap(), original);
+}
+
+#[test]
+fn unlabelled_or_reserved_windows_apps_use_a_safe_unknown_folder() {
+    let tmp = Scratch::new();
+    let vault = tmp.vault();
+    for label in ["", "   ", "...", "CON", "NUL.txt", "COM¹", "LPT²", "Unknown app"] {
+        let capture = vault.save_png(&png(66), label).unwrap();
+        assert_eq!(capture.app, "Unknown app", "unexpected label for {label:?}");
+        assert_eq!(capture.path.parent().unwrap(), vault.root_dir().join("Unknown app"));
+        assert_inside(&capture.path, vault.root_dir());
+    }
+    assert_eq!(tmp.vault().records().unwrap().len(), 8);
+}

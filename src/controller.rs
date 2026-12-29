@@ -240,6 +240,35 @@ impl Controller {
         self.tray_actions.try_recv().ok()
     }
     pub fn tray(&mut self, cc: &eframe::CreationContext<'_>) -> io::Result<()> {
+        let result = self.init_tray(cc);
+        // Optional diagnostic for the isolated synthetic fixture only.
+        // Never logs paths or capture data, and never runs for normal startup.
+        if std::env::args_os().skip(1).eq(["--tray-demo"]) {
+            if let Some(log) =
+                std::env::var_os("NEXUS_TRAY_SMOKE_LOG").map(std::path::PathBuf::from)
+            {
+                let temp = std::fs::canonicalize(std::env::temp_dir()).ok();
+                let parent = log.parent().and_then(|p| std::fs::canonicalize(p).ok());
+                if log.is_absolute()
+                    && parent.zip(temp).is_some_and(|(p, t)| p.starts_with(t))
+                    && log
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+                {
+                    use std::io::Write;
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&log)
+                    {
+                        let _ = writeln!(file, "tray initialization result: {:?}", result);
+                    }
+                }
+            }
+        }
+        result
+    }
+    fn init_tray(&mut self, cc: &eframe::CreationContext<'_>) -> io::Result<()> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let control_live = self.control.clone();
         let fixture = control_live.is_none() && std::env::args_os().any(|a| a == "--tray-demo");
@@ -543,8 +572,16 @@ impl Session {
             if self.source.sequence() == seq {
                 match read {
                     Ok(Some(png)) => {
-                        self.monitor.ack(seq);
-                        report(self.process(v, g, &png, &app, Origin::Clipboard), post);
+                        let source_app = self.source.clipboard_app(&app);
+                        // Clipboard owner lookup happens after the image read.
+                        // Don't cross-label bytes with a newer clipboard event.
+                        if self.source.sequence() == seq {
+                            self.monitor.ack(seq);
+                            report(
+                                self.process(v, g, &png, &source_app, Origin::Clipboard),
+                                post,
+                            );
+                        }
                     }
                     Ok(None) => self.monitor.ack(seq),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

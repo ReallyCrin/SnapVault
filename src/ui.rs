@@ -36,6 +36,12 @@ fn file_name(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+fn folder_name(p: &Path) -> String {
+    p.parent()
+        .and_then(Path::file_name)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Library".into())
+}
 fn date(when: SystemTime, format: &str) -> String {
     let d: chrono::DateTime<chrono::Local> = when.into();
     d.format(format).to_string()
@@ -594,15 +600,15 @@ impl VaultUi {
                     .selected()
                     .map(|r| {
                         format!(
-                            "{}  /  {} × {}  /  {}",
-                            r.app,
+                            "Folder: {}  /  {} × {}  /  {}",
+                            folder_name(&r.path),
                             r.width,
                             r.height,
                             date(r.created_at, "%H:%M")
                         )
                     })
                     .unwrap_or_else(|| "Take a snip with Win + Shift + S.".into());
-                ui.add(egui::Label::new(txt(desc, 12., MUTED)).truncate());
+                ui.add(egui::Label::new(txt(&desc, 12., MUTED)).truncate()).on_hover_text(&desc);
                 let h = (ui.available_height() * 0.41).clamp(95., 158.);
                 let (r, res) =
                     ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
@@ -646,7 +652,7 @@ impl VaultUi {
                 });
                 rule(ui);
                 ui.horizontal(|ui| {
-                    ui.label(mono("RECENT CAPTURES", 10., MUTED));
+                    ui.label(mono("AUTO-FILED BY APP", 10., MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
@@ -665,7 +671,7 @@ impl VaultUi {
                     ui.add_space(5.);
                     ui.label(txt("Nothing saved yet.", 14., INK).strong());
                     ui.label(txt(
-                        "Start monitoring to keep your new captures organized by app.",
+                        "Start monitoring to automatically save new screenshots in their app folders.",
                         12.,
                         MUTED,
                     ));
@@ -720,7 +726,7 @@ impl VaultUi {
                                 clipped.text(
                                     r.min + vec2(11., 18.),
                                     Align2::LEFT_TOP,
-                                    &c.app,
+                                    format!("Folder: {}", folder_name(&c.path)),
                                     F::proportional(10.),
                                     MUTED,
                                 );
@@ -807,7 +813,7 @@ impl VaultUi {
                         p.rect_filled(r,3.,if selected{C::from_rgb(226,236,220)}else if resp.hovered(){PAPER}else{WHITE});
                         if selected{p.rect_filled(Rect::from_min_size(r.min,vec2(3.,r.height())),1.,C::from_rgb(53,101,66));}
                         let name=file_name(&record.path);
-                        let sub=format!("{}   ·   {}",record.app,date(record.created_at,"%d %b, %H:%M"));
+                        let sub=format!("Folder: {}   ·   {}",folder_name(&record.path),date(record.created_at,"%d %b, %H:%M"));
                         let left=r.left()+11.;let cp=ui.painter().with_clip_rect(r.shrink2(vec2(7.,1.)));
                         cp.text(pos2(left,r.top()+9.),Align2::LEFT_TOP,&name,F::proportional(15.),INK);
                         cp.text(pos2(left,r.top()+31.),Align2::LEFT_TOP,&sub,F::proportional(12.),MUTED);
@@ -841,15 +847,16 @@ impl VaultUi {
                     .selected()
                     .map(|r| {
                         format!(
-                            "{}   /   {}   /   {} × {} px",
-                            r.app,
+                            "Folder: {}   /   {}   /   {} × {} px",
+                            folder_name(&r.path),
                             date(r.created_at, "%d %b %Y, %H:%M"),
                             r.width,
                             r.height
                         )
                     })
                     .unwrap_or_else(|| "Select a capture to inspect its image and details.".into());
-                ui.add(egui::Label::new(txt(desc, 13., MUTED)).truncate());
+                ui.add(egui::Label::new(txt(&desc, 13., MUTED)).truncate())
+                    .on_hover_text(&desc);
                 ui.add_space(4.);
                 let size = vec2(ui.available_width(), (ui.available_height() - 51.).max(95.));
                 let (r, response) = ui.allocate_exact_size(size, Sense::click());
@@ -896,24 +903,39 @@ impl VaultUi {
         }
     }
     fn show(&mut self, ctx: &egui::Context) {
+        // Native tray restore is explicit intent. Cancel any close event
+        // carried forward from the hidden frame before re-showing the HWND.
+        self.hide_on_start = false;
         self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
+        self.hidden = false;
+        self.hide_on_start = false;
         if self.ctrl.active() {
             let _ = self.ctrl.toggle();
         }
+        // eframe consumes the Close viewport event on the following frame.
+        // A tray-only/hidden window otherwise has no input to drive that frame.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
     }
     fn handle_lifecycle(&mut self, ctx: &egui::Context) {
+        let mut restored = false;
         while let Some(cmd) = self.ctrl.tray_action() {
             match cmd {
-                crate::tray::TrayAction::Show => self.show(ctx),
+                crate::tray::TrayAction::Show => {
+                    self.show(ctx);
+                    restored = true;
+                }
                 crate::tray::TrayAction::Toggle => {
                     self.show(ctx);
+                    restored = true;
                     // Tray resumes only via the ordinary consent flow when
                     // the controller signals that prior consent is absent.
                     if !self.ctrl.active() {
@@ -926,6 +948,10 @@ impl VaultUi {
                     return;
                 }
             }
+        }
+        // A queued tray Show/Toggle takes precedence over a stale OS close.
+        if restored {
+            return;
         }
         if self.hide_on_start {
             self.hide_on_start = false;
@@ -1269,8 +1295,12 @@ fn paint_stage(ui: &egui::Ui, r: Rect, view: &Viewer, selected: bool, empty_libr
 }
 impl eframe::App for VaultUi {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_lifecycle(ctx);
+        if !self.quitting {
+            self.handle_lifecycle(ctx);
+        }
         if self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
         let messages = self.ctrl.poll_updates();
@@ -1456,6 +1486,8 @@ mod ui_tests {
         assert!(!a.expanded);
         let shapes = paint(&mut a, &ctx, vec![], 360., 465.);
         let safe = Rect::from_min_size(Pos2::ZERO, vec2(360., 465.));
+        assert!(safe.contains(label(&shapes, "AUTO-FILED BY APP")));
+        assert!(safe.contains(label(&shapes, "Folder: Studio")));
         for s in [
             "Open",
             "Rename",
@@ -1490,5 +1522,34 @@ mod ui_tests {
         click(&mut a, &ctx, label(&shapes, "Done"));
         assert!(!a.settings);
         assert!(!a.ctrl.active());
+    }
+    #[test]
+    fn explicit_tray_restore_cancels_any_stale_close_before_unhiding() {
+        let (_fixture, mut a, ctx) = fixture(false);
+        a.hidden = true;
+        a.hide_on_start = true;
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run(input, |ctx| a.show(ctx));
+        assert!(!a.hidden);
+        assert!(!a.hide_on_start);
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        let cancel = commands
+            .iter()
+            .position(|c| matches!(c, egui::ViewportCommand::CancelClose))
+            .unwrap();
+        let show = commands
+            .iter()
+            .position(|c| matches!(c, egui::ViewportCommand::Visible(true)))
+            .unwrap();
+        assert!(cancel < show);
+        assert!(!commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Visible(false))));
     }
 }
